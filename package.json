@@ -3,10 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
+    "dev": "concurrently -n web,wasm -c blue,yellow -k --kill-others-on-fail \"next dev\" \"pnpm wasm:watch\"",
+    "dev:web": "next dev",
+    "build": "pnpm wasm:build:release && next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "wasm:build": "wasm-pack build rust --target web --out-dir ../lib/wasm --out-name image_core --dev",
+    "wasm:build:release": "wasm-pack build rust --target web --out-dir ../lib/wasm --out-name image_core --release",
+    "wasm:watch": "cargo watch -w rust/src -w rust/Cargo.toml -s \"pnpm wasm:build\"",
+    "wasm:clean": "rm -rf lib/wasm rust/target"
   },
   "dependencies": {
     "@remixicon/react": "^4.9.0",
@@ -25,6 +30,7 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "concurrently": "^9.2.1",
     "eslint": "^9",
     "eslint-config-next": "16.2.6",
     "tailwindcss": "^4",

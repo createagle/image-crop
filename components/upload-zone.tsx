@@ -9,6 +9,7 @@ import {
   RiFlashlightLine,
 } from "@remixicon/react";
 import { cn, formatBytes } from "@/lib/utils";
+import { WasmCheck } from "@/components/wasm-check";
 
 interface UploadZoneProps {
   onFile: (file: File) => void;
@@ -144,6 +145,8 @@ export function UploadZone({ onFile }: UploadZoneProps) {
             desc="文件不离开浏览器"
           />
         </div>
+
+        <WasmCheck />
       </div>
     </div>
   );

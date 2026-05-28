@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["rust"]
+# Future members (uncomment when added):
+# members = ["rust", "rust-cli", "rust-bench"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.83"
+
+# Workspace-level release tuning. Individual crates may override.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

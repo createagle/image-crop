@@ -6,7 +6,7 @@
       "runtimeExecutable": "zsh",
       "runtimeArgs": [
         "-c",
-        "pnpm dev"
+        "pnpm dev:web"
       ],
       "port": 3000,
       "autoPort": true
