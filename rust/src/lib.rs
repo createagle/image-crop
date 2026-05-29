@@ -59,6 +59,77 @@ pub fn version() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Demo: WASM directly manipulates a DOM element looked up by id.
+//
+// These functions exist purely as a talk-time demo. They reach into the host
+// document via `web-sys` — NOT through JS glue — to prove that wasm has full
+// DOM access on the main thread. See `docs/演讲demo-wasm操作dom.md` for the
+// live-coding script.
+//
+// IMPORTANT: `window()` / `document()` only exist on the **main thread**.
+// If you `postMessage` an instance of this wasm to a Web Worker and call
+// these functions there, every lookup returns `None` and you get a clear
+// error. That's the boundary line: compute → Worker, DOM → main thread.
+// ---------------------------------------------------------------------------
+
+use wasm_bindgen::JsCast;
+use web_sys::HtmlElement;
+
+/// Find `document.getElementById(id)` or return a readable error.
+/// Shared by all three demo functions below.
+fn get_element_by_id(id: &str) -> Result<web_sys::Element, JsError> {
+    let doc = web_sys::window()
+        .ok_or_else(|| JsError::new("no `window` — wasm must run on the main thread for DOM access"))?
+        .document()
+        .ok_or_else(|| JsError::new("no `document` on window"))?;
+    doc.get_element_by_id(id)
+        .ok_or_else(|| JsError::new(&format!("element #{id} not found")))
+}
+
+/// Set `textContent` of `#{id}`. Equivalent JS:
+/// `document.getElementById(id).textContent = text`.
+#[wasm_bindgen(js_name = setTextById)]
+pub fn set_text_by_id(id: &str, text: &str) -> Result<(), JsError> {
+    let el = get_element_by_id(id)?;
+    el.set_text_content(Some(text));
+    Ok(())
+}
+
+/// Add one or more CSS classes to `#{id}`. Accepts a space-separated list,
+/// like `"ring-2 ring-emerald-500"`. We split on whitespace and call
+/// `classList.add` once per token — the native `DOMTokenList.add()` throws
+/// `InvalidCharacterError` if you hand it a string with spaces in it, so
+/// this wrapper exists to make the JS-facing API forgiving.
+#[wasm_bindgen(js_name = addClassById)]
+pub fn add_class_by_id(id: &str, class_names: &str) -> Result<(), JsError> {
+    let el = get_element_by_id(id)?;
+    let list = el.class_list();
+    for token in class_names.split_whitespace() {
+        list.add_1(token)
+            .map_err(|_| JsError::new(&format!("classList.add({token:?}) failed")))?;
+    }
+    Ok(())
+}
+
+/// Set `style.backgroundColor` on `#{id}`. Equivalent JS:
+/// `document.getElementById(id).style.backgroundColor = color`.
+///
+/// Demonstrates the `Element → HtmlElement` down-cast: `.style()` lives on
+/// `HtmlElement`, not on the base `Element`, so we need `dyn_into`.
+#[wasm_bindgen(js_name = paintById)]
+pub fn paint_by_id(id: &str, color: &str) -> Result<(), JsError> {
+    let el = get_element_by_id(id)?;
+    let html_el: HtmlElement = el
+        .dyn_into()
+        .map_err(|_| JsError::new("element is not an HTMLElement"))?;
+    html_el
+        .style()
+        .set_property("background-color", color)
+        .map_err(|_| JsError::new("style.setProperty failed"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Image probe
 // ---------------------------------------------------------------------------
 

@@ -10,6 +10,7 @@ import {
 } from "@remixicon/react";
 import { cn, formatBytes } from "@/lib/utils";
 import { WasmCheck } from "@/components/wasm-check";
+import { DomDemo } from "@/components/dom-demo";
 
 interface UploadZoneProps {
   onFile: (file: File) => void;
@@ -147,6 +148,7 @@ export function UploadZone({ onFile }: UploadZoneProps) {
         </div>
 
         <WasmCheck />
+        <DomDemo />
       </div>
     </div>
   );
