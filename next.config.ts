@@ -3,6 +3,7 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   // Turbopack handles wasm imports natively, so an empty object is enough
   // to silence the "webpack config without turbopack config" warning.
+  output: "export",
   turbopack: {},
 
   // Webpack fallback for `next dev --webpack` and production `next build`
