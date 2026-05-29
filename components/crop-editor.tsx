@@ -12,6 +12,20 @@ import { cn } from "@/lib/utils";
 
 export type Rect = { x: number; y: number; w: number; h: number };
 
+/// Layout info the editor publishes upward so callers (page.tsx) can convert
+/// the crop rectangle from container pixels into source-pixel space when
+/// exporting. Everything is in *container coordinates* — the same coordinate
+/// system the [`Rect`] passed in `onCropChange` uses.
+export interface EditorLayout {
+  /// Multiplier the source image was scaled by to fit the editor canvas.
+  /// `source_pixel * fit` = container pixel (before any user rotate/scale).
+  fit: number;
+  /// Center of the displayed image rect, in container coords. CSS rotation /
+  /// scale happen around this point.
+  imageCenterX: number;
+  imageCenterY: number;
+}
+
 interface CropEditorProps {
   src: string;
   rotation: number;
@@ -20,6 +34,7 @@ interface CropEditorProps {
   crop: Rect | null;
   onCropChange: (crop: Rect) => void;
   onImageReady: (dims: { width: number; height: number }) => void;
+  onLayoutChange?: (layout: EditorLayout) => void;
 }
 
 type DragMode =
@@ -45,6 +60,7 @@ export function CropEditor({
   crop,
   onCropChange,
   onImageReady,
+  onLayoutChange,
 }: CropEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerSize, setContainerSize] = useState({ w: 0, h: 0 });
@@ -76,6 +92,18 @@ export function CropEditor({
   const displayH = imgNat ? imgNat.h * fit : 0;
   const imgLeft = (containerSize.w - displayW) / 2;
   const imgTop = (containerSize.h - displayH) / 2;
+
+  // Publish current layout upward whenever it changes. This is what page.tsx
+  // needs to convert container-space crop rectangles into source-pixel space
+  // at export time.
+  useEffect(() => {
+    if (!onLayoutChange || !imgNat || fit === 0) return;
+    onLayoutChange({
+      fit,
+      imageCenterX: imgLeft + displayW / 2,
+      imageCenterY: imgTop + displayH / 2,
+    });
+  }, [onLayoutChange, imgNat, fit, imgLeft, imgTop, displayW, displayH]);
 
   // Initialize crop to image bounds once
   useEffect(() => {

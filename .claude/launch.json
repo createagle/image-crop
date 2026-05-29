@@ -2,7 +2,17 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "image-crop",
+      "name": "dev",
+      "runtimeExecutable": "zsh",
+      "runtimeArgs": [
+        "-c",
+        "pnpm dev"
+      ],
+      "port": 3000,
+      "autoPort": true
+    },
+    {
+      "name": "dev:web",
       "runtimeExecutable": "zsh",
       "runtimeArgs": [
         "-c",

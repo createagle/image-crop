@@ -1,16 +1,38 @@
-//! image_core — GIF/WebP animated image crop core.
+//! image_core — animated GIF/WebP crop core, compiled to WebAssembly.
 //!
-//! This crate compiles to WebAssembly via `wasm-pack` and is consumed
-//! by the Next.js frontend through ES module imports.
+//! Module layout:
+//!   - `frame`         — format-agnostic intermediate representation
+//!   - `error`         — flat error enum, displayed to JS as strings
+//!   - `decode::{gif}` — input parsers, all yielding `Iterator<Item = Frame>`
+//!   - `encode::{gif}` — output writers, consuming the same iterators
 //!
-//! The functions below are stubs to verify the Rust → wasm → JS toolchain
-//! end-to-end. Real decode / transform / encode work will replace them.
+//! Public WASM API (this file):
+//!   - `probe(bytes)`         — quick format/dimensions/frame-count read
+//!   - `roundtripGif(bytes)`  — M1: decode a GIF and re-encode it, no transform
+//!   - smoke tests (`hello`, `add`, `version`) kept for toolchain verification
+
+use std::io::Cursor;
 
 use wasm_bindgen::prelude::*;
 
-/// Called by `wasm-pack`-generated glue right after instantiation.
-/// Installs a panic hook so Rust panics surface as readable
-/// `console.error` messages in the browser instead of `RuntimeError: unreachable`.
+mod decode;
+mod encode;
+mod error;
+mod frame;
+mod transform;
+
+use crate::decode::gif::GifDecoder;
+use crate::decode::webp::WebpDecoder;
+use crate::frame::Format;
+use crate::transform::{WarpParams, warp_frame};
+
+// ---------------------------------------------------------------------------
+// Init / smoke tests
+// ---------------------------------------------------------------------------
+
+/// Called by `wasm-pack`-generated glue right after instantiation. Installs a
+/// panic hook so Rust panics surface as readable `console.error` messages in
+/// the browser instead of `RuntimeError: unreachable`.
 #[wasm_bindgen(start)]
 pub fn __start() {
     #[cfg(feature = "console_error_panic_hook")]
@@ -29,15 +51,246 @@ pub fn add(left: u32, right: u32) -> u32 {
     left + right
 }
 
-/// Reports the crate version baked in at compile time. Useful for
-/// confirming the loaded wasm matches the source you think it does.
+/// Reports the crate version baked in at compile time. Useful for confirming
+/// the loaded wasm matches the source you think it does.
 #[wasm_bindgen]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
 // ---------------------------------------------------------------------------
-// Native-only tests (run with `cargo test`, NOT inside wasm).
+// Image probe
+// ---------------------------------------------------------------------------
+
+/// Lightweight metadata about an input file. JS gets each field via the
+/// auto-generated getters listed below.
+#[wasm_bindgen]
+pub struct ImageInfo {
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    format: String,
+}
+
+#[wasm_bindgen]
+impl ImageInfo {
+    #[wasm_bindgen(getter)]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    #[wasm_bindgen(getter)]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    #[wasm_bindgen(getter, js_name = frameCount)]
+    pub fn frame_count(&self) -> u32 {
+        self.frame_count
+    }
+    #[wasm_bindgen(getter)]
+    pub fn format(&self) -> String {
+        self.format.clone()
+    }
+}
+
+/// Sniff format and report dimensions + frame count without doing full pixel
+/// work. Both GIF and WebP probes parse only headers — no per-frame decode.
+#[wasm_bindgen]
+pub fn probe(bytes: &[u8]) -> Result<ImageInfo, JsError> {
+    let fmt = decode::sniff(bytes).map_err(to_js)?;
+    let (w, h, count) = match fmt {
+        Format::Gif => decode::gif::count_frames(Cursor::new(bytes)).map_err(to_js)?,
+        Format::Webp => decode::webp::probe_info(Cursor::new(bytes)).map_err(to_js)?,
+    };
+    Ok(ImageInfo {
+        width: w,
+        height: h,
+        frame_count: count,
+        format: fmt.as_str().to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// M1: GIF → GIF round-trip (no transform)
+// ---------------------------------------------------------------------------
+
+/// Decode a GIF and re-encode it. Output bytes differ from input because we
+/// re-quantize each frame independently, but the *animation* must look the same
+/// (same dimensions, same frame count, same delays).
+///
+/// This is the milestone-1 smoke test for the decode → encode pipeline. Once
+/// it works, M2 plugs a crop step between the two; M3 adds rotate/scale.
+#[wasm_bindgen(js_name = roundtripGif)]
+pub fn roundtrip_gif(bytes: &[u8]) -> Result<Vec<u8>, JsError> {
+    let fmt = decode::sniff(bytes).map_err(to_js)?;
+    if fmt != Format::Gif {
+        return Err(JsError::new("roundtripGif: input is not a GIF"));
+    }
+
+    let decoder = GifDecoder::new(Cursor::new(bytes)).map_err(to_js)?;
+    let canvas = decoder.canvas();
+
+    encode::gif::encode(canvas.width, canvas.height, decoder, true).map_err(to_js)
+}
+
+// ---------------------------------------------------------------------------
+// M3: crop + rotate + scale (GIF → GIF)
+// ---------------------------------------------------------------------------
+
+/// Parameters for a single export operation. Constructed on the JS side from
+/// the editor's current state; see `transform::warp::WarpParams` for the
+/// coordinate-space contract.
+///
+/// We keep this as a flat `#[wasm_bindgen]` struct (rather than passing a
+/// `JsValue` and serde-deserializing) because the field set is small and
+/// strongly typed — wasm-bindgen generates a TypeScript class with a
+/// constructor that takes the same args, which is exactly what we want.
+#[wasm_bindgen]
+pub struct CropOptions {
+    src_w: u32,
+    src_h: u32,
+    rotation_rad: f32,
+    total_scale: f32,
+    image_center_x: f32,
+    image_center_y: f32,
+    crop_x: f32,
+    crop_y: f32,
+    crop_w: f32,
+    crop_h: f32,
+    output_w: u32,
+    output_h: u32,
+}
+
+#[wasm_bindgen]
+impl CropOptions {
+    // Positional constructor — JS calls `new CropOptions(src_w, src_h, ...)`.
+    // The argument order matches the field order above; if you reorder fields,
+    // update the JS call site too.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        src_w: u32,
+        src_h: u32,
+        rotation_rad: f32,
+        total_scale: f32,
+        image_center_x: f32,
+        image_center_y: f32,
+        crop_x: f32,
+        crop_y: f32,
+        crop_w: f32,
+        crop_h: f32,
+        output_w: u32,
+        output_h: u32,
+    ) -> Self {
+        Self {
+            src_w,
+            src_h,
+            rotation_rad,
+            total_scale,
+            image_center_x,
+            image_center_y,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            output_w,
+            output_h,
+        }
+    }
+}
+
+impl CropOptions {
+    /// Internal: convert to the warp-layer struct.
+    fn to_warp(&self) -> WarpParams {
+        WarpParams {
+            src_w: self.src_w,
+            src_h: self.src_h,
+            rotation_rad: self.rotation_rad,
+            total_scale: self.total_scale,
+            image_center_x: self.image_center_x,
+            image_center_y: self.image_center_y,
+            crop_x: self.crop_x,
+            crop_y: self.crop_y,
+            crop_w: self.crop_w,
+            crop_h: self.crop_h,
+            output_w: self.output_w,
+            output_h: self.output_h,
+        }
+    }
+}
+
+/// Decode the input, apply [`CropOptions`] to every frame, re-encode in the
+/// **same format** as the input. Dispatches by sniffing the file header.
+///
+/// Streaming over the decode iterator means peak memory stays bounded to
+/// roughly two canvas buffers (current decode + current warp output) plus the
+/// growing output `Vec`. We never collect frames.
+#[wasm_bindgen(js_name = cropAnimated)]
+pub fn crop_animated(bytes: &[u8], opts: &CropOptions) -> Result<Vec<u8>, JsError> {
+    let fmt = decode::sniff(bytes).map_err(to_js)?;
+    let warp = opts.to_warp();
+    warp.validate().map_err(|e| JsError::new(&e))?;
+
+    match fmt {
+        Format::Gif => {
+            let decoder = GifDecoder::new(Cursor::new(bytes)).map_err(to_js)?;
+            check_src_dims("cropAnimated[gif]", decoder.canvas(), &warp)?;
+            // Apply warp lazily; encoder consumes.
+            let transformed =
+                decoder.map(move |fr| fr.map(|f| warp_frame(&f, &warp)));
+            encode::gif::encode(opts.output_w, opts.output_h, transformed, true)
+                .map_err(to_js)
+        }
+        Format::Webp => {
+            let decoder = WebpDecoder::new(Cursor::new(bytes)).map_err(to_js)?;
+            check_src_dims("cropAnimated[webp]", decoder.canvas(), &warp)?;
+            let loop_forever = decoder.loops_forever();
+            let transformed =
+                decoder.map(move |fr| fr.map(|f| warp_frame(&f, &warp)));
+            encode::webp::encode(opts.output_w, opts.output_h, transformed, loop_forever)
+                .map_err(to_js)
+        }
+    }
+}
+
+/// Backwards-compat alias: `cropGif` still works for callers that haven't
+/// migrated yet. Routes through the new dispatcher; rejects non-GIF input.
+#[wasm_bindgen(js_name = cropGif)]
+pub fn crop_gif(bytes: &[u8], opts: &CropOptions) -> Result<Vec<u8>, JsError> {
+    let fmt = decode::sniff(bytes).map_err(to_js)?;
+    if fmt != Format::Gif {
+        return Err(JsError::new("cropGif: input is not a GIF (use cropAnimated)"));
+    }
+    crop_animated(bytes, opts)
+}
+
+/// Cross-check the source dims the caller claimed against what the decoder
+/// actually reports. Mismatch = wrong coordinate math on the JS side; better
+/// to fail loud than produce a subtly wrong crop.
+fn check_src_dims(
+    ctx: &str,
+    canvas: crate::frame::Canvas,
+    warp: &WarpParams,
+) -> Result<(), JsError> {
+    if canvas.width != warp.src_w || canvas.height != warp.src_h {
+        return Err(JsError::new(&format!(
+            "{ctx}: source dims mismatch — opts say {}x{}, decoder reports {}x{}",
+            warp.src_w, warp.src_h, canvas.width, canvas.height,
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn to_js(e: error::Error) -> JsError {
+    JsError::new(&e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Native-only tests
 // ---------------------------------------------------------------------------
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
@@ -46,6 +299,11 @@ mod tests {
     #[test]
     fn add_works() {
         assert_eq!(add(2, 3), 5);
+    }
+
+    #[test]
+    fn sniff_rejects_garbage() {
+        assert!(decode::sniff(&[0; 32]).is_err());
     }
 
     #[test]

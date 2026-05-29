@@ -17,6 +17,15 @@ js-sys = "0.3"
 # Better panic messages in the browser console during development
 console_error_panic_hook = { version = "0.1", optional = true }
 
+# Decoding / encoding
+gif = "0.13"
+image-webp = "0.2"
+
+# Color quantization for GIF encoding.
+# `default-features = false` opts out of the C `libimagequant` build —
+# we need the pure-Rust path for wasm32.
+imagequant = { version = "4", default-features = false }
+
 [features]
 default = ["console_error_panic_hook"]
 
